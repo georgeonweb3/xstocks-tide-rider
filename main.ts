@@ -1,474 +1,463 @@
-// Tide Rider — core-and-satellite bot for the 24h xStocks race.
+// Tide Rider: a three-sleeve bot for the 24-hour xStocks race.
 //
-// The harness (agent-fun/bars-replay/v1) sends a hello, then one batch
-// per minute carrying that minute's bar for each of NVDAX, QQQX, SPYX
-// and TSLAX, and expects one reply of orders per batch, echoing the
-// batch seq. Orders decided on a bar fill at the next bar's open.
-// The account starts at $1,000, long only, and a full-size round trip
-// costs roughly 42 bps once the 10 bps fee, 5 bps slippage and pool
-// impact are counted. Two bars decide whether the bot matters at all:
-// it must finish the dev window in profit or it never races, and on
-// the unseen race window it needs at least 20 filled trades with max
-// drawdown at most 25% or it ranks below every compliant entry.
+// The replay harness (agent-fun/bars-replay/v1) opens with a hello,
+// then delivers one batch per minute holding that minute's bar for
+// NVDAX, QQQX, SPYX and TSLAX. Each batch gets exactly one reply of
+// orders echoing its seq, and an order decided on a bar fills at the
+// next bar's open. The paper account starts at $1,000, long only.
+// A full round trip costs about 42 bps all-in (10 bps fee, 5 bps
+// slippage, pool impact), which punishes churn hard. Two bars decide
+// whether this bot matters: it must finish the dev window in profit
+// to race at all, and on the unseen race window it needs 20+ filled
+// trades with max drawdown of 25% or less.
 //
-// Evidence from the prior stocks race shaped the design. The durable
-// dev-board winners were dip accumulators holding a core beside
-// sliced dip buys (28 trades, +$21.10; core-satellite, +$16.80),
-// while high-churn bots bled $35-55 to fees and the 187-trade leader
-// was fitted to that one window. A first draft with per-lot trailing
-// exits and a trend-chasing leg lost $6.65 in backtest: the leg
-// bought late strength and trailed out near cost, and per-lot stops
-// fired into dips that average-cost banking would have ridden out.
-// So this bot splits the work into three sleeves with narrow jobs:
+// Why three sleeves: in the earlier stocks race the durable dev-board
+// winners paired a held core with sliced dip buys, while high-turnover
+// bots bled $35-55 into fees and the 187-trade leader was fitted to a
+// single window. An early draft here lost $6.65 in backtest by chasing
+// late strength with a trend leg and stopping each lot on its own;
+// average-cost banking rode those dips out instead. So each sleeve
+// below has one narrow job.
 //
-// Core sleeve — earn the drift. Each name gets 21% of equity on the
-// first tradable bar (84% invested, $160 left as working cash) and
-// is then simply held behind a 180 bps trailing stop measured from
-// its peak close. If a leg breaks, it exits to cash instead of
-// bleeding. A stopped core may come back exactly once, at half size
-// (10.5% of equity), and only when the recovery looks real: at
-// least 240 bars after the stop, close at least 20 bps above the
-// 60-bar EMA, the 30-bar return positive and the 240-bar return
-// back above -150 bps, never after bar 1200. A gap-and-recover day
-// is not watched from the sidelines; a slow bleed is not re-bought.
+// Core — collect the drift. Every name starts at 21% of equity on its
+// first tradable bar (84% invested, $160 of working cash) and is held
+// behind a 180 bps trailing stop under its peak close. A leg that
+// breaks goes to cash rather than bleeding. It may return exactly
+// once, at half size (10.5% of equity), after a 240-bar cooldown, and
+// only on evidence of recovery: close at least 20 bps above the
+// 60-bar EMA, a positive 30-bar return, a 240-bar return above
+// -150 bps, and never after bar 1200. A gap-and-recover day is not
+// watched from the sidelines; a slow bleed is not re-bought.
 //
-// Satellite lots — print the trades, harvest the dips. A $110 lot is
-// bought when a name sits more than 55 bps under its 240-bar high
-// while already reclaiming (30-bar return positive), with the
-// 240-bar return above -100 bps so the buy is a dip, not a
-// freefall. A regime gate adds a second lock: ordinary lots need
-// the 240-bar return above -120 bps; the single exception is a
-// half-size $55 deep lot when the close is at least 110 bps under
-// the 60-bar EMA, for washouts that have already stretched. At most
-// five lots per name, at least 30 bars apart, none after bar 1340,
-// and a lot buy must leave $40 of cash untouched. Exits run off
-// average cost tracked from the harness's own fills: at +110 bps
-// over cost one lot is banked; at -130 bps the lots are cut back
-// down to core size. Averaging into a dip therefore improves the
-// bank price instead of triggering a stop.
+// Satellites — print trades and harvest dips. A $110 slice is bought
+// when a name sits more than 55 bps below its 240-bar high while
+// already turning up (30-bar return positive) with the 240-bar return
+// above -100 bps, so the buy is a dip rather than a freefall. A regime
+// gate adds a second lock: ordinary slices need the 240-bar return
+// above -120 bps; the lone exception is a half-size $55 deep slice
+// when the close is at least 110 bps under the 60-bar EMA, reserved
+// for washouts that have already stretched. Caps: five slices per
+// name, 30 bars between buys, nothing after bar 1340, a 45% self-cap
+// per name (inside the harness 50% limit), and every slice buy must
+// leave $40 of cash untouched for the probes. Exits run off average
+// cost tracked from the harness's own fills: at +110 bps over cost
+// one slice is banked; at -130 bps the slices are cut back to core
+// size. Averaging into a dip therefore improves the bank price
+// instead of tripping a stop.
 //
-// Pace probes — insure the trade bar. While filled trades trail a
+// Probes — insure the trade count. While filled trades trail a
 // 26-trade pace across the 1,440-bar window, a $35 probe cycles on
-// whichever of SPYX/QQQX has moved less over the last 60 bars,
-// exiting at +30 bps, -30 bps or after 75 bars. A round trip costs
-// about $0.12, so the 20-trade bar prints even in a flat window
-// where no dip ever triggers. The $40 reserve above exists so a
-// held lot can never starve these probes.
+// whichever of SPYX/QQQX has moved less over 60 bars, exiting at
+// +30 bps, -30 bps or after 75 bars. A round trip costs roughly
+// $0.12, so the 20-trade bar prints even in a flat window where no
+// dip ever triggers.
 //
-// There is deliberately no equity-wide halt. In stress backtests a
+// There is deliberately no equity-wide halt: in stress backtests a
 // flatten-and-stop guard locked in gap losses and then blocked the
-// dip buys that recovered them; the per-name trailing stops and
-// the regime gate already bound a bleed without that failure mode.
-// A self-cap also keeps any name under 45% of equity, inside the
-// harness's 50% position cap, and buys in one reply never spend
-// more than the cash held when the reply is decided (sell proceeds
-// never fund same-reply buys).
+// dip buys that recovered them. The per-name trailing stops and the
+// regime gate bound a bleed without that failure mode. Buys in one
+// reply never spend more than the cash held when the reply is
+// decided; sell proceeds never fund same-reply buys.
 //
-// All arithmetic is exact integer math on closes and fill prices,
-// in basis points via cross-multiplication: no floats, no clock,
-// no randomness, no network, no files. The same bars always
-// produce the same orders, byte for byte.
+// Everything is exact BigInt arithmetic in basis points via
+// cross-multiplication: no floats, no clock, no randomness, no
+// network, no files. Identical bars always yield identical orders.
 
 import { runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
 
-const TICKERS = ['NVDAX', 'QQQX', 'SPYX', 'TSLAX'] as const;
-type Ticker = (typeof TICKERS)[number];
+const SYMBOLS = ['NVDAX', 'QQQX', 'SPYX', 'TSLAX'] as const;
+type SymbolName = (typeof SYMBOLS)[number];
 
-const BPS_DEN = 10000n;
+const DEN = 10000n;
+const SLIPPAGE_BPS = 300;
 
-// Core sleeve.
-const CORE_WEIGHT_BPS = 2100n; // 21% of equity per name
-const CORE_TRAIL_BPS = 9820n; // exit under 98.20% of the peak close
-const REENTRY_WEIGHT_BPS = 1050n; // half size on the way back in
-const REENTRY_EMA_BPS = 10020n; // close at least +20 bps over EMA60
+// Core parameters.
+const CORE_BPS = 2100n; // 21% of equity per name
+const TRAIL_BPS = 9820n; // exit below 98.20% of peak close (-180 bps)
+const REENTRY_BPS = 1050n; // half-size re-entry
+const REENTRY_EMA_BPS = 10020n; // close >= EMA60 + 20 bps
 const REENTRY_R240_BPS = 9850n; // 240-bar return above -150 bps
-const CORE_COOLDOWN_BARS = 240;
-const REENTRY_DEADLINE_BAR = 1200;
+const COOLDOWN = 240;
+const REENTRY_LAST_BAR = 1200;
 
-// Satellite lots.
-const LOT_NOTIONAL = 110_000_000n; // $110
-const DEEP_LOT_NOTIONAL = 55_000_000n; // $55
-const PROBE_RESERVE = 40_000_000n; // $40 of cash lots may not touch
-const DIP_BPS = 9945n; // under 99.45% of the 240-bar high
+// Satellite parameters.
+const SLICE = 110_000_000n; // $110
+const DEEP_SLICE = 55_000_000n; // $55
+const CASH_RESERVE = 40_000_000n; // $40 slices may not touch
+const DIP_BPS = 9945n; // below 99.45% of the 240-bar high
 const GUARD_BPS = 9900n; // 240-bar return above -100 bps
 const REGIME_BPS = 9880n; // 240-bar return above -120 bps
-const DEEP_EMA_BPS = 9890n; // at or under 98.90% of EMA60
-const LOT_TP_BPS = 10110n; // bank one lot at +110 bps over avg cost
-const LOT_SL_BPS = 9870n; // cut lots to core at -130 bps under cost
-const MAX_LOTS = 5;
-const LOT_GAP_BARS = 30;
-const LOT_DEADLINE_BAR = 1340;
-const NAME_CAP_PCT = 45n; // self-cap, inside the harness 50%
+const DEEP_EMA_BPS = 9890n; // at or below 98.90% of EMA60
+const BANK_BPS = 10110n; // bank one slice at +110 bps over avg cost
+const CUT_BPS = 9870n; // cut slices to core at -130 bps under cost
+const MAX_SLICES = 5;
+const SLICE_GAP = 30;
+const SLICE_LAST_BAR = 1340;
+const NAME_CAP = 45n; // percent of equity, self-imposed
 
-// Lookbacks. EMA60 uses alpha 2/61 and is stored scaled x1000.
-const LONG_BARS = 240;
-const SHORT_BARS = 30;
+// Lookbacks. EMA60 uses alpha 2/61, stored scaled by 1000.
+const LONG = 240;
+const SHORT = 30;
 const EMA_DEN = 61n;
 
-// Pace probes.
-const PROBE_NOTIONAL = 35_000_000n; // $35
-const PROBE_TP_BPS = 10030n;
-const PROBE_SL_BPS = 9970n;
-const PROBE_MAX_BARS = 75;
-const PACE_TRADES = 26n;
-const WINDOW_BARS = 1440n;
-const PROBE_FIRST_SEQ = 180;
-const PROBE_LAST_SEQ = 1380;
-const PROBE_CHECK_EVERY = 45;
-const PROBE_POOL: Ticker[] = ['SPYX', 'QQQX'];
+// Probe parameters.
+const PROBE_SIZE = 35_000_000n; // $35
+const PROBE_UP_BPS = 10030n;
+const PROBE_DOWN_BPS = 9970n;
+const PROBE_HOLD = 75;
+const PACE = 26n;
+const WINDOW = 1440n;
+const PROBE_FROM = 180;
+const PROBE_UNTIL = 1380;
+const PROBE_EVERY = 45;
+const PROBE_NAMES: SymbolName[] = ['SPYX', 'QQQX'];
 
-const SLIPPAGE_CAP_BPS = 300;
+type BuyTag = 'core' | 'lot' | 'probe';
 
-type BuyKind = 'core' | 'lot' | 'probe';
-
-interface Ledger {
-  closes: bigint[];
-  ema60x1000: bigint | null;
-  avgCost: bigint | null; // weighted average fill price while held
-  units: bigint; // quantity tracked from fills (avg-cost weight)
-  lots: number; // satellite lots currently held
-  lastLotBar: number;
-  peakClose: bigint | null; // high-water close since the leg opened
-  coreSent: boolean; // opening core buy has gone out
-  coreOpen: boolean; // core still alive (false after its stop)
-  reentered: boolean; // one-shot core re-entry already used
-  coreStoppedBar: number;
-  buysInFlight: number; // buys sent, fill not yet reported
+interface NameState {
+  history: bigint[];
+  emaX1000: bigint | null;
+  avgCost: bigint | null;
+  heldUnits: bigint;
+  slices: number;
+  lastSliceBar: number;
+  peak: bigint | null;
+  coreSent: boolean;
+  coreAlive: boolean;
+  reentryUsed: boolean;
+  stoppedAt: number;
+  pendingBuys: number;
 }
 
-function freshLedger(): Ledger {
+function newNameState(): NameState {
   return {
-    closes: [],
-    ema60x1000: null,
+    history: [],
+    emaX1000: null,
     avgCost: null,
-    units: 0n,
-    lots: 0,
-    lastLotBar: -1_000_000_000,
-    peakClose: null,
+    heldUnits: 0n,
+    slices: 0,
+    lastSliceBar: -1_000_000_000,
+    peak: null,
     coreSent: false,
-    coreOpen: true,
-    reentered: false,
-    coreStoppedBar: -1_000_000_000,
-    buysInFlight: 0,
+    coreAlive: true,
+    reentryUsed: false,
+    stoppedAt: -1_000_000_000,
+    pendingBuys: 0,
   };
 }
 
-const ledgers = new Map<Ticker, Ledger>();
-for (const t of TICKERS) ledgers.set(t, freshLedger());
+const book = new Map<SymbolName, NameState>();
+for (const s of SYMBOLS) book.set(s, newNameState());
 
-const buyKinds = new Map<string, BuyKind>();
-let orderSeq = 0;
-let fillsSeen = 0;
-let openProbe: { ticker: Ticker; units: bigint; entry: bigint; entryBar: number } | null = null;
+const pendingTags = new Map<string, BuyTag>();
+let nextId = 0;
+let filledCount = 0;
+let probe: { symbol: SymbolName; units: bigint; entryPrice: bigint; entryBar: number } | null = null;
 
-function isTicker(s: string): s is Ticker {
-  return (TICKERS as readonly string[]).includes(s);
+function known(s: string): s is SymbolName {
+  return (SYMBOLS as readonly string[]).includes(s);
 }
 
-/** Compare price with ref * bps/10000: -1 below, 0 equal, 1 above. */
-function cmpBps(price: bigint, ref: bigint, bps: bigint): number {
-  const lhs = price * BPS_DEN;
-  const rhs = ref * bps;
-  return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+/** Sign of (price - ref * bps/10000): -1, 0 or 1. */
+function vsBps(price: bigint, ref: bigint, bps: bigint): number {
+  const left = price * DEN;
+  const right = ref * bps;
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
-/** Same comparison with ref an EMA stored scaled x1000. */
-function cmpEmaBps(price: bigint, emaX1000: bigint, bps: bigint): number {
-  const lhs = price * 1000n * BPS_DEN;
-  const rhs = emaX1000 * bps;
-  return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+/** Same test with the reference an EMA stored scaled by 1000. */
+function vsEmaBps(price: bigint, emaX1000: bigint, bps: bigint): number {
+  const left = price * 1000n * DEN;
+  const right = emaX1000 * bps;
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
-/** Fold the fills a batch reports into the ledgers and the probe. */
-function ingestFills(batch: Batch): void {
-  for (const f of batch.fills) {
-    if (!isTicker(f.symbol)) continue;
-    const led = ledgers.get(f.symbol)!;
-    const kind = buyKinds.get(f.client_id);
-    if (f.status !== 'filled') {
-      if (kind !== undefined) {
-        if (f.side === 'buy') led.buysInFlight = Math.max(0, led.buysInFlight - 1);
-        buyKinds.delete(f.client_id);
+/** Fold reported fills into per-name state and the open probe. */
+function absorbFills(batch: Batch): void {
+  for (const fill of batch.fills) {
+    if (!known(fill.symbol)) continue;
+    const st = book.get(fill.symbol)!;
+    const tag = pendingTags.get(fill.client_id);
+    if (fill.status !== 'filled') {
+      if (tag !== undefined) {
+        if (fill.side === 'buy') st.pendingBuys = Math.max(0, st.pendingBuys - 1);
+        pendingTags.delete(fill.client_id);
       }
       continue;
     }
-    fillsSeen += 1;
-    const units = BigInt(f.qty);
-    if (f.side === 'buy') {
-      const price = BigInt(f.price);
-      if (led.units > 0n && led.avgCost !== null) {
-        led.avgCost = (led.avgCost * led.units + price * units) / (led.units + units);
-      } else {
-        led.avgCost = price;
-      }
-      led.units += units;
-      if (kind !== undefined) {
-        led.buysInFlight = Math.max(0, led.buysInFlight - 1);
-        if (kind === 'probe') {
-          openProbe = { ticker: f.symbol, units, entry: price, entryBar: batch.seq - 1 };
+    filledCount += 1;
+    const qty = BigInt(fill.qty);
+    if (fill.side === 'buy') {
+      const px = BigInt(fill.price);
+      st.avgCost =
+        st.heldUnits > 0n && st.avgCost !== null
+          ? (st.avgCost * st.heldUnits + px * qty) / (st.heldUnits + qty)
+          : px;
+      st.heldUnits += qty;
+      if (tag !== undefined) {
+        st.pendingBuys = Math.max(0, st.pendingBuys - 1);
+        if (tag === 'probe') {
+          probe = { symbol: fill.symbol, units: qty, entryPrice: px, entryBar: batch.seq - 1 };
         }
-        buyKinds.delete(f.client_id);
+        pendingTags.delete(fill.client_id);
       }
     } else {
-      led.units = units >= led.units ? 0n : led.units - units;
-      if (openProbe !== null && openProbe.ticker === f.symbol) {
-        openProbe.units = units >= openProbe.units ? 0n : openProbe.units - units;
-        if (openProbe.units === 0n) openProbe = null;
+      st.heldUnits = qty >= st.heldUnits ? 0n : st.heldUnits - qty;
+      if (probe !== null && probe.symbol === fill.symbol) {
+        probe.units = qty >= probe.units ? 0n : probe.units - qty;
+        if (probe.units === 0n) probe = null;
       }
-      if (led.units === 0n) {
-        led.avgCost = null;
-        led.lots = 0;
-        led.peakClose = null;
+      if (st.heldUnits === 0n) {
+        st.avgCost = null;
+        st.slices = 0;
+        st.peak = null;
       }
     }
   }
 }
 
 /**
- * One reply's order book. Buys draw down the cash held at decision
- * time and respect the harness weight room and minimum notional;
- * sells are clipped to the held quantity and never emit a partial
- * sale worth less than the minimum notional.
+ * Accumulates one reply. Buys draw only on cash held at decision
+ * time, respect the harness weight room and the minimum notional;
+ * sells clip to the held quantity and skip partial sales worth
+ * less than the minimum notional.
  */
-class Desk {
+class Reply {
   readonly orders: OrderInput[] = [];
-  private spendable: bigint;
-  private readonly minNotional: bigint;
+  private cash: bigint;
+  private readonly floor: bigint;
   private readonly state: BarsState;
 
   constructor(state: BarsState) {
     this.state = state;
-    this.spendable = state.cash;
-    this.minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+    this.cash = state.cash;
+    this.floor = BigInt(state.hello.fees.min_notional_quote_units);
   }
 
-  get cashLeft(): bigint {
-    return this.spendable;
+  get cashRemaining(): bigint {
+    return this.cash;
   }
 
-  buy(ticker: Ticker, wanted: bigint, kind: BuyKind): boolean {
-    const room = this.state.weightRoom(ticker);
-    const amount = wanted < room ? wanted : room;
-    if (amount < this.minNotional || amount > this.spendable) return false;
-    orderSeq += 1;
-    const id = `${kind}-${orderSeq}`;
+  buy(symbol: SymbolName, want: bigint, tag: BuyTag): boolean {
+    const room = this.state.weightRoom(symbol);
+    const amount = want < room ? want : room;
+    if (amount < this.floor || amount > this.cash) return false;
+    nextId += 1;
+    const id = `${tag}-${nextId}`;
     this.orders.push({
       side: 'buy',
-      symbol: ticker,
+      symbol,
       notional_quote_units: amount,
-      max_slippage_bps: SLIPPAGE_CAP_BPS,
+      max_slippage_bps: SLIPPAGE_BPS,
       client_id: id,
     });
-    buyKinds.set(id, kind);
-    ledgers.get(ticker)!.buysInFlight += 1;
-    this.spendable -= amount;
+    pendingTags.set(id, tag);
+    book.get(symbol)!.pendingBuys += 1;
+    this.cash -= amount;
     return true;
   }
 
-  sell(ticker: Ticker, units: bigint): boolean {
+  sell(symbol: SymbolName, units: bigint): boolean {
     if (units <= 0n) return false;
-    const pos = this.state.positions.get(ticker);
+    const pos = this.state.positions.get(symbol);
     if (pos === undefined || pos.qty === 0n) return false;
     const qty = units < pos.qty ? units : pos.qty;
-    if (qty < pos.qty && this.state.value(ticker, qty) < this.minNotional) return false;
-    orderSeq += 1;
+    if (qty < pos.qty && this.state.value(symbol, qty) < this.floor) return false;
+    nextId += 1;
     this.orders.push({
       side: 'sell',
-      symbol: ticker,
+      symbol,
       qty,
-      max_slippage_bps: SLIPPAGE_CAP_BPS,
-      client_id: `sell-${orderSeq}`,
+      max_slippage_bps: SLIPPAGE_BPS,
+      client_id: `sell-${nextId}`,
     });
     return true;
   }
 }
 
 /**
- * Exit checks for a held leg, in priority order: bank a lot, cut
- * lots to core, then the core trailing stop. Returns true when a
- * check matched, meaning this bar is spent on the exit and no new
- * buy is considered for the name.
+ * Exit ladder for a held name, in order: bank one slice, cut slices
+ * back to core size, then the core trailing stop. True means an exit
+ * rule matched and this bar is spent — no fresh buy for the name.
  */
-function exitChecks(
+function runExits(
   state: BarsState,
-  desk: Desk,
-  ticker: Ticker,
-  led: Ledger,
+  reply: Reply,
+  symbol: SymbolName,
+  st: NameState,
   close: bigint,
   held: bigint,
-  k: number,
+  barIndex: number,
 ): boolean {
-  if (led.peakClose === null || close > led.peakClose) led.peakClose = close;
-  const value = state.value(ticker, held);
-  const cost = led.avgCost;
+  if (st.peak === null || close > st.peak) st.peak = close;
+  const worth = state.value(symbol, held);
+  const cost = st.avgCost;
 
-  if (led.lots > 0 && cost !== null && cmpBps(close, cost, LOT_TP_BPS) >= 0) {
-    let units = value === 0n ? 0n : (held * LOT_NOTIONAL) / value;
+  if (st.slices > 0 && cost !== null && vsBps(close, cost, BANK_BPS) >= 0) {
+    let units = worth === 0n ? 0n : (held * SLICE) / worth;
     if (units * 2n > held) units = held / 2n;
-    if (desk.sell(ticker, units)) led.lots -= 1;
+    if (reply.sell(symbol, units)) st.slices -= 1;
     return true;
   }
-  if (led.lots > 0 && cost !== null && cmpBps(close, cost, LOT_SL_BPS) <= 0) {
-    const coreValue = led.coreOpen ? (state.equity * CORE_WEIGHT_BPS) / BPS_DEN : 0n;
-    if (value > coreValue) {
-      const keep = value === 0n ? 0n : (held * coreValue) / value;
-      if (desk.sell(ticker, held - keep)) led.lots = 0;
+  if (st.slices > 0 && cost !== null && vsBps(close, cost, CUT_BPS) <= 0) {
+    const coreWorth = st.coreAlive ? (state.equity * CORE_BPS) / DEN : 0n;
+    if (worth > coreWorth) {
+      const keep = worth === 0n ? 0n : (held * coreWorth) / worth;
+      if (reply.sell(symbol, held - keep)) st.slices = 0;
     }
     return true;
   }
-  if (led.coreOpen && led.peakClose !== null && cmpBps(close, led.peakClose, CORE_TRAIL_BPS) < 0) {
-    if (desk.sell(ticker, held)) {
-      led.coreOpen = false;
-      led.peakClose = null;
-      led.lots = 0;
-      led.coreStoppedBar = k;
+  if (st.coreAlive && st.peak !== null && vsBps(close, st.peak, TRAIL_BPS) < 0) {
+    if (reply.sell(symbol, held)) {
+      st.coreAlive = false;
+      st.peak = null;
+      st.slices = 0;
+      st.stoppedAt = barIndex;
     }
     return true;
   }
   return false;
 }
 
-/** One-shot half-size core re-entry on an EMA60 reclaim. */
-function maybeReenter(
+/** The one permitted half-size core re-entry, on an EMA60 reclaim. */
+function tryReentry(
   state: BarsState,
-  desk: Desk,
-  ticker: Ticker,
-  led: Ledger,
+  reply: Reply,
+  symbol: SymbolName,
+  st: NameState,
   close: bigint,
   held: bigint,
-  k: number,
-  ago: (n: number) => bigint,
+  barIndex: number,
+  back: (n: number) => bigint,
 ): boolean {
-  if (led.coreOpen || led.reentered || held !== 0n) return false;
-  if (k < LONG_BARS || k > REENTRY_DEADLINE_BAR) return false;
-  if (k - led.coreStoppedBar < CORE_COOLDOWN_BARS) return false;
-  if (led.ema60x1000 === null) return false;
-  if (cmpEmaBps(close, led.ema60x1000, REENTRY_EMA_BPS) < 0) return false;
-  if (close <= ago(SHORT_BARS)) return false;
-  if (cmpBps(close, ago(LONG_BARS), REENTRY_R240_BPS) <= 0) return false;
-  if (desk.buy(ticker, (state.equity * REENTRY_WEIGHT_BPS) / BPS_DEN, 'core')) {
-    led.coreOpen = true;
-    led.reentered = true;
-    led.peakClose = close;
+  if (st.coreAlive || st.reentryUsed || held !== 0n) return false;
+  if (barIndex < LONG || barIndex > REENTRY_LAST_BAR) return false;
+  if (barIndex - st.stoppedAt < COOLDOWN) return false;
+  if (st.emaX1000 === null) return false;
+  if (vsEmaBps(close, st.emaX1000, REENTRY_EMA_BPS) < 0) return false;
+  if (close <= back(SHORT)) return false;
+  if (vsBps(close, back(LONG), REENTRY_R240_BPS) <= 0) return false;
+  if (reply.buy(symbol, (state.equity * REENTRY_BPS) / DEN, 'core')) {
+    st.coreAlive = true;
+    st.reentryUsed = true;
+    st.peak = close;
   }
   return true;
 }
 
-/** Satellite dip lot: ordinary slice, or the deep-lot exception. */
-function maybeDipLot(
+/** Satellite dip slice: the ordinary route, or the deep exception. */
+function trySlice(
   state: BarsState,
-  desk: Desk,
-  ticker: Ticker,
-  led: Ledger,
+  reply: Reply,
+  symbol: SymbolName,
+  st: NameState,
   close: bigint,
   held: bigint,
-  k: number,
-  ago: (n: number) => bigint,
+  barIndex: number,
+  back: (n: number) => bigint,
 ): void {
-  if (k < LONG_BARS || k > LOT_DEADLINE_BAR) return;
-  if (k - led.lastLotBar < LOT_GAP_BARS) return;
-  if (k - led.coreStoppedBar < CORE_COOLDOWN_BARS) return;
-  if (led.lots + led.buysInFlight >= MAX_LOTS) return;
-  if (close <= ago(SHORT_BARS)) return;
+  if (barIndex < LONG || barIndex > SLICE_LAST_BAR) return;
+  if (barIndex - st.lastSliceBar < SLICE_GAP) return;
+  if (barIndex - st.stoppedAt < COOLDOWN) return;
+  if (st.slices + st.pendingBuys >= MAX_SLICES) return;
+  if (close <= back(SHORT)) return;
 
   let high = close;
-  for (let i = k - LONG_BARS; i <= k; i++) {
-    if (led.closes[i] > high) high = led.closes[i];
+  for (let i = barIndex - LONG; i <= barIndex; i++) {
+    if (st.history[i] > high) high = st.history[i];
   }
-  const valueNow = held === 0n ? 0n : state.value(ticker, held);
-  if (valueNow * 100n >= state.equity * NAME_CAP_PCT) return;
-  if (cmpBps(close, high, DIP_BPS) >= 0) return; // not 55 bps under the high
+  const worthNow = held === 0n ? 0n : state.value(symbol, held);
+  if (worthNow * 100n >= state.equity * NAME_CAP) return;
+  if (vsBps(close, high, DIP_BPS) >= 0) return; // not 55 bps under the high
 
-  const ref240 = ago(LONG_BARS);
-  const ordinary = cmpBps(close, ref240, GUARD_BPS) > 0 && cmpBps(close, ref240, REGIME_BPS) > 0;
+  const ref240 = back(LONG);
+  const ordinary = vsBps(close, ref240, GUARD_BPS) > 0 && vsBps(close, ref240, REGIME_BPS) > 0;
   if (ordinary) {
-    if (desk.cashLeft >= LOT_NOTIONAL + PROBE_RESERVE && desk.buy(ticker, LOT_NOTIONAL, 'lot')) {
-      led.lots += 1;
-      led.lastLotBar = k;
+    if (reply.cashRemaining >= SLICE + CASH_RESERVE && reply.buy(symbol, SLICE, 'lot')) {
+      st.slices += 1;
+      st.lastSliceBar = barIndex;
     }
     return;
   }
-  const deep = led.ema60x1000 !== null && cmpEmaBps(close, led.ema60x1000, DEEP_EMA_BPS) <= 0;
-  if (deep && desk.cashLeft >= DEEP_LOT_NOTIONAL + PROBE_RESERVE && desk.buy(ticker, DEEP_LOT_NOTIONAL, 'lot')) {
-    led.lots += 1;
-    led.lastLotBar = k;
+  const deep = st.emaX1000 !== null && vsEmaBps(close, st.emaX1000, DEEP_EMA_BPS) <= 0;
+  if (deep && reply.cashRemaining >= DEEP_SLICE + CASH_RESERVE && reply.buy(symbol, DEEP_SLICE, 'lot')) {
+    st.slices += 1;
+    st.lastSliceBar = barIndex;
   }
 }
 
 /** Advance one name by one bar: history, core, exits, entries. */
-function stepTicker(state: BarsState, batch: Batch, desk: Desk, ticker: Ticker): void {
-  const led = ledgers.get(ticker)!;
-  const bar = batch.bars.find((b) => b.symbol === ticker);
+function advance(state: BarsState, batch: Batch, reply: Reply, symbol: SymbolName): void {
+  const st = book.get(symbol)!;
+  const bar = batch.bars.find((b) => b.symbol === symbol);
   if (bar === undefined) return;
   const close = BigInt(bar.c);
-  led.closes.push(close);
-  const k = led.closes.length - 1;
-  led.ema60x1000 =
-    led.ema60x1000 === null
-      ? close * 1000n
-      : led.ema60x1000 + ((close * 1000n - led.ema60x1000) * 2n) / EMA_DEN;
-  const ago = (n: number): bigint => led.closes[k - n];
+  st.history.push(close);
+  const k = st.history.length - 1;
+  st.emaX1000 =
+    st.emaX1000 === null ? close * 1000n : st.emaX1000 + ((close * 1000n - st.emaX1000) * 2n) / EMA_DEN;
+  const back = (n: number): bigint => st.history[k - n];
 
-  if (!led.coreSent) {
-    if (desk.buy(ticker, (state.equity * CORE_WEIGHT_BPS) / BPS_DEN, 'core')) led.coreSent = true;
+  if (!st.coreSent) {
+    if (reply.buy(symbol, (state.equity * CORE_BPS) / DEN, 'core')) st.coreSent = true;
     return;
   }
-  const pos = state.positions.get(ticker);
+  const pos = state.positions.get(symbol);
   const held = pos === undefined ? 0n : pos.qty;
-  if (held > 0n && exitChecks(state, desk, ticker, led, close, held, k)) return;
-  if (maybeReenter(state, desk, ticker, led, close, held, k, ago)) return;
-  maybeDipLot(state, desk, ticker, led, close, held, k, ago);
+  if (held > 0n && runExits(state, reply, symbol, st, close, held, k)) return;
+  if (tryReentry(state, reply, symbol, st, close, held, k, back)) return;
+  trySlice(state, reply, symbol, st, close, held, k, back);
 }
 
-/** Service the open probe, then launch one if the pace trails. */
-function probeStep(state: BarsState, desk: Desk): void {
+/** Close out the open probe if due; launch one while pace trails. */
+function probeCycle(state: BarsState, reply: Reply): void {
   const seq = state.seq;
-  if (openProbe !== null) {
-    const led = ledgers.get(openProbe.ticker)!;
-    if (led.closes.length > 0) {
-      const close = led.closes[led.closes.length - 1];
-      const done =
-        cmpBps(close, openProbe.entry, PROBE_TP_BPS) >= 0 ||
-        cmpBps(close, openProbe.entry, PROBE_SL_BPS) <= 0 ||
-        seq - openProbe.entryBar >= PROBE_MAX_BARS;
-      if (done && desk.sell(openProbe.ticker, openProbe.units)) openProbe = null;
+  if (probe !== null) {
+    const st = book.get(probe.symbol)!;
+    if (st.history.length > 0) {
+      const close = st.history[st.history.length - 1];
+      const finished =
+        vsBps(close, probe.entryPrice, PROBE_UP_BPS) >= 0 ||
+        vsBps(close, probe.entryPrice, PROBE_DOWN_BPS) <= 0 ||
+        seq - probe.entryBar >= PROBE_HOLD;
+      if (finished && reply.sell(probe.symbol, probe.units)) probe = null;
     }
   }
-  if (openProbe !== null) return;
-  if (seq < PROBE_FIRST_SEQ || seq > PROBE_LAST_SEQ || seq % PROBE_CHECK_EVERY !== 0) return;
-  if (BigInt(fillsSeen) * WINDOW_BARS >= PACE_TRADES * BigInt(seq)) return;
+  if (probe !== null) return;
+  if (seq < PROBE_FROM || seq > PROBE_UNTIL || seq % PROBE_EVERY !== 0) return;
+  if (BigInt(filledCount) * WINDOW >= PACE * BigInt(seq)) return;
 
   // Calmer name first: smaller 60-bar move in bps of its own price,
-  // compared cross-multiplied so no division rounds the ranking.
-  const ranked = [...PROBE_POOL].sort((a, b) => {
-    const move = (t: Ticker): { num: bigint; den: bigint } => {
-      const c = ledgers.get(t)!.closes;
-      if (c.length <= 60) return { num: 0n, den: 1n };
-      const d = c[c.length - 1] - c[c.length - 61];
-      return { num: d < 0n ? -d : d, den: c[c.length - 61] };
+  // ranked by cross-multiplication so no division rounds the order.
+  const ranked = [...PROBE_NAMES].sort((a, b) => {
+    const move = (t: SymbolName): { num: bigint; den: bigint } => {
+      const h = book.get(t)!.history;
+      if (h.length <= 60) return { num: 0n, den: 1n };
+      const d = h[h.length - 1] - h[h.length - 61];
+      return { num: d < 0n ? -d : d, den: h[h.length - 61] };
     };
     const ma = move(a);
     const mb = move(b);
-    const lhs = ma.num * mb.den;
-    const rhs = mb.num * ma.den;
-    return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+    const left = ma.num * mb.den;
+    const right = mb.num * ma.den;
+    return left < right ? -1 : left > right ? 1 : 0;
   });
-  for (const ticker of ranked) {
-    const led = ledgers.get(ticker)!;
-    if (led.closes.length === 0 || led.buysInFlight > 0) continue;
-    const pos = state.positions.get(ticker);
-    const v = pos === undefined ? 0n : state.value(ticker, pos.qty);
-    if (v * 100n <= state.equity * NAME_CAP_PCT && desk.buy(ticker, PROBE_NOTIONAL, 'probe')) break;
+  for (const symbol of ranked) {
+    const st = book.get(symbol)!;
+    if (st.history.length === 0 || st.pendingBuys > 0) continue;
+    const pos = state.positions.get(symbol);
+    const worth = pos === undefined ? 0n : state.value(symbol, pos.qty);
+    if (worth * 100n <= state.equity * NAME_CAP && reply.buy(symbol, PROBE_SIZE, 'probe')) break;
   }
 }
 
 await runBars({
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
     if (state.warmingUp) return [];
-    ingestFills(batch);
-    const desk = new Desk(state);
-    for (const ticker of TICKERS) stepTicker(state, batch, desk, ticker);
-    probeStep(state, desk);
-    return desk.orders;
+    absorbFills(batch);
+    const reply = new Reply(state);
+    for (const symbol of SYMBOLS) advance(state, batch, reply, symbol);
+    probeCycle(state, reply);
+    return reply.orders;
   },
 });
