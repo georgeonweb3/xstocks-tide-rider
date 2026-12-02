@@ -21,7 +21,7 @@
 //
 // Core — collect the drift. Every name starts at 21% of equity on its
 // first tradable bar (84% invested, $160 of working cash) and is held
-// behind a 180 bps trailing stop under its peak close. A leg that
+// behind a 160 bps trailing stop under its peak close. A leg that
 // breaks goes to cash rather than bleeding. It may return exactly
 // once, at half size (10.5% of equity), after a 240-bar cooldown, and
 // only on evidence of recovery: close at least 20 bps above the
@@ -73,7 +73,7 @@ const SLIPPAGE_BPS = 300;
 
 // Core parameters.
 const CORE_BPS = 2100n; // 21% of equity per name
-const TRAIL_BPS = 9820n; // exit below 98.20% of peak close (-180 bps)
+const TRAIL_BPS = 9840n; // exit below 98.40% of peak close (-160 bps)
 const REENTRY_BPS = 1050n; // half-size re-entry
 const REENTRY_EMA_BPS = 10020n; // close >= EMA60 + 20 bps
 const REENTRY_R240_BPS = 9850n; // 240-bar return above -150 bps
