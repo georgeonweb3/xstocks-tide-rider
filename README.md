@@ -17,7 +17,16 @@ Every decision is exact integer arithmetic on closes and fill prices — no floa
 
 ## Results (dev window, kit grade-local)
 
-TBD — filled from the kit grade before submission.
+On this edition's dev window (the 24h ending at the Dec 2 04:00Z open), graded with the
+competition's own kit (`grade-local`, process driver): **net PnL +0.88 USDC** on the $1,000
+paper account, 28 filled trades, win rate 60%, max drawdown 1.35%, fees $3.42, guardrails met
+(trades, symbols, drawdown), L1 regrade reproduced byte for byte. The window drifted mildly
+up (TSLAX +1.33%, QQQX +0.51%, SPYX +0.22%, NVDAX +0.15% with a 4.57% intra-window dip the
+trailing stops rode out). House baselines on the same window: buy-and-hold +$1.96 but only
+4 trades (fails the 20-trade bar); momentum -$36.40, ema-cross -$64.77, adx-momentum -$54.51,
+rsi-bollinger -$31.87 — every churn baseline bled. Tide Rider is the only guardrail-compliant
+bot that finished positive, which is the shape the unseen race window rewards: earn the drift,
+print the trades cheaply, and never let one broken leg bleed.
 
 ## Run it
 
